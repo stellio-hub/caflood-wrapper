@@ -102,13 +102,18 @@ log = logging.getLogger("caflood_build")
 # Tuning parameters (#8431, advice of the CAFLOOD developers). Each one can be
 # overridden by the optional input.tuningConfig ("Advanced settings" of the
 # frontend), key by key; a missing or null key keeps the default.
-#   alpha    limits dt from the flow velocity; 0.1 as in the benchmark cases
-#            of the original paper. Near 0 the model stays at Min DT.
+#   alpha    limits dt from the flow velocity and from the potential
+#            velocity of inflow events (alpha * cell size / velocity). The
+#            CAFLOOD developers suggest 0.1 (benchmark cases of the original
+#            paper), but with an inflow on a single 5 m cell 0.1 pins dt to
+#            Min DT from about 100 m3/s on and is ~7x slower than 0.7 below:
+#            0.7 until a comparison on real cases says otherwise. Near 0 the
+#            model stays at Min DT.
 #   max_dt / min_dt  bounds of the adaptive time step.
 #   roughness_global Manning's n.
 # Slope Tolerance has no fixed default: see default_slope_tolerance().
 DEFAULT_TUNING = dict(
-    alpha=0.1,
+    alpha=0.7,
     max_dt=5.0,
     min_dt=0.1,
     roughness_global=0.03,

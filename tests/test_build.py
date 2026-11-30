@@ -79,7 +79,7 @@ def test_config_csv(tmp_path, dem_path, execution):
     assert config["Raster VEL Vector"] == ["false"]
     assert config["Raster Decimal Places"] == ["3"]
     # Defaults without tuningConfig - and no warning about it any more.
-    assert config["Alpha (Fraction DT 0.0-1.0)"] == ["0.1"]
+    assert config["Alpha (Fraction DT 0.0-1.0)"] == ["0.7"]
     assert config["Max DT (seconds)"] == ["5.0"]
     assert config["Min DT (seconds)"] == ["0.1"]
     assert config["Roughness Global"] == ["0.03"]
@@ -122,9 +122,9 @@ def test_slope_tolerance_floor_and_undefined_slope(tmp_path):
 def test_tuning_config_overrides_key_by_key(tmp_path, dem_path, execution):
     config, result = tuning_of(tmp_path, execution, {
         "type": "JsonProperty",
-        "json": {"alpha": 0.7, "minDt": None, "slopeTolerance": "0.5"},  # null = default, numeric string ok
+        "json": {"alpha": 0.5, "minDt": None, "slopeTolerance": "0.5"},  # null = default, numeric string ok
     })
-    assert config["Alpha (Fraction DT 0.0-1.0)"] == ["0.7"]
+    assert config["Alpha (Fraction DT 0.0-1.0)"] == ["0.5"]
     assert config["Min DT (seconds)"] == ["0.1"]
     assert config["Max DT (seconds)"] == ["5.0"]
     assert config["Slope Tolerance (%)"] == ["0.5"]
@@ -190,7 +190,7 @@ def test_job_json(tmp_path, dem_path, execution):
     assert json.loads((work / "job.json").read_text()) == {
         "serviceExecutionId": EXECUTION_ID, "studyAreaId": STUDY_AREA_ID,
         "crs": "EPSG:2154", "timeEndS": 129600.0,
-        "tuning": {"alpha": 0.1, "maxDt": 5.0, "minDt": 0.1, "roughnessGlobal": 0.03,
+        "tuning": {"alpha": 0.7, "maxDt": 5.0, "minDt": 0.1, "roughnessGlobal": 0.03,
                    "slopeTolerance": SLOPE_TOL, "maxIterations": 100_000_000,
                    "slopeToleranceSource": "dem", "demMedianSlopePercent": round(MEDIAN_SLOPE, 3)},
     }

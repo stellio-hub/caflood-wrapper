@@ -366,7 +366,7 @@ the CAFLOOD developers (#8431 (CAFlood time-step parameters)):
 | `tuningConfig` key | `config.csv` row              | Default                                                                                   | Allowed       |
 | ------------------ | ----------------------------- | ----------------------------------------------------------------------------------------- | ------------- |
 | `slopeTolerance`   | `Slope Tolerance (%)`         | a tenth of the DEM's median slope (in %), at least 0.1 (CAFLOOD's own default)            | ≥ 0           |
-| `alpha`            | `Alpha (Fraction DT 0.0-1.0)` | 0.1 (benchmark cases of the original paper)                                               | 0.01 to 1     |
+| `alpha`            | `Alpha (Fraction DT 0.0-1.0)` | 0.7 (see below)                                                                           | 0.01 to 1     |
 | `minDt`            | `Min DT (seconds)`            | 0.1                                                                                       | > 0, ≤ `maxDt` |
 | `maxDt`            | `Max DT (seconds)`            | 5                                                                                         | ≤ 60          |
 | `roughnessGlobal`  | `Roughness Global`            | 0.03 (Manning's n)                                                                        | > 0           |
@@ -383,7 +383,17 @@ the CAFLOOD developers (#8431 (CAFlood time-step parameters)):
   the median is lower than the mean, so the tolerance is on the accurate
   side: `test8DEMFinal.asc` gets 0.29 % where CAFLOOD's own benchmark setup
   uses 0.528 % (a tenth of its mean slope).
-- **Alpha** near 0 would pin the step to `Min DT` for the whole run.
+- **Alpha** also limits the step from the *potential* velocity of inflow
+  events: `Alpha × cell size / √(Q / zone area × 9.81)`. A point inflow
+  goes into a single cell, so on 5 m cells the CAFLOOD developers' 0.1
+  (benchmark cases of the original paper) gives 0.16 s at 25 m³/s and pins
+  the step to `Min DT` from about 100 m³/s on, about 7 times slower than
+  0.7. Hence 0.7, until a comparison on real cases says otherwise. Alpha
+  near 0 would pin the step to `Min DT` for the whole run.
+- **A run can sit at `Min DT` whatever the settings:** with 2,200 m³/s into
+  one 5 m cell (dev test "Niagara falls"), the step stayed at 0.1 s for the
+  whole run (`Last DT = 0.1`, 71,904 iterations for 2 h), so alpha and Slope
+  Tolerance changed neither the run time nor the results.
 - **Each key is optional,** and so is `tuningConfig`: a missing or `null` key
   keeps its default. Values are numbers (numeric strings are accepted).
 - **Any value outside its range fails the build** (exit 1) with the list of
@@ -464,7 +474,7 @@ Time End (seconds),129600.0
 Max DT (seconds),5.0
 Min DT (seconds),0.1
 Update DT (seconds),60.0
-Alpha (Fraction DT 0.0-1.0),0.1
+Alpha (Fraction DT 0.0-1.0),0.7
 Max Iterations,100000000
 Slope Tolerance (%),5.134
 Roughness Global,0.03
@@ -492,7 +502,7 @@ georeference the outputs; `tuning` is there for provenance only:
   "crs": "EPSG:2154",
   "timeEndS": 129600.0,
   "tuning": {
-    "alpha": 0.1,
+    "alpha": 0.7,
     "maxDt": 5.0,
     "minDt": 0.1,
     "roughnessGlobal": 0.03,
@@ -1008,8 +1018,10 @@ They don't cover the real SSH, Stellio and S3 calls. For those, use the
   the target platform: broker, tenant, `FILE_STORAGE_URL` and its realm.
 - **No `tuningConfig` in current payloads yet:** runs use the defaults of
   [§3.2](#32-tuning-parameters) until the frontend sends advanced settings.
-  The Alpha default (0.1) is still to be compared with the former 0.7 on a
-  real run. Boundary Ele is always -10000 (open boundary).
+  Boundary Ele is always -10000 (open boundary).
+- **A point inflow goes into a single DEM cell:** large discharges then
+  force tiny time steps (see Alpha in [§3.2](#32-tuning-parameters)).
+  Spreading it over a few cells would speed such runs up.
 - **Final PATCH retries have no cap:** if a `finalize` can never be PATCHed
   (e.g. the ServiceExecution was deleted), it's re-sent at every poll.
 - **Number of snapshots** = `Time End / outputRecoringPeriod` per variable
