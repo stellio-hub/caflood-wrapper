@@ -180,11 +180,12 @@ def notification(execution: dict) -> dict:
 # Synthetic CAFLOOD run: config.csv + output.log in the real formats
 # --------------------------------------------------------------------------
 
-def config_text(time_end_s: float = 3600, name: str = EXECUTION_ID) -> str:
+def config_text(time_end_s: float = 3600, name: str = EXECUTION_ID, max_iter: int = 100_000_000) -> str:
     short = name.rsplit(":", 1)[-1]
     return (
         f"Simulation Name,{name}\r\nShort Name (for outputs),{short}\r\nModel Type,WCA2Dv2\r\n"
         f"Time Start (seconds),0\r\nTime End (seconds),{time_end_s}\r\nUpdate DT (seconds),60.0\r\n"
+        f"Max Iterations,{max_iter}\r\n"
     )
 
 
@@ -226,10 +227,13 @@ def caflood_log(time_end_s: int = 3600, period_s: int = 900) -> tuple[list[str],
 
 
 def status_bundle(*, exit_code: str = "", alive: str = "yes", log_lines: list[str] | None = None,
-                  time_end_s: float = 3600, claim_age: str = "", publish_result: str = "") -> str:
+                  time_end_s: float = 3600, claim_age: str = "", publish_result: str = "",
+                  max_iter: int = 100_000_000) -> str:
     """What caflood_poll.py's remote scan prints for one run folder."""
     log_lines = log_lines or []
     text = "".join(log_lines).encode()[-65536:].decode(errors="replace")
     code = "".join(l for l in log_lines if l.startswith("CODE:"))
-    return (f"@@exit_code\n{exit_code}\n@@alive\n{alive}\n@@config\n{config_text(time_end_s)}\n"
-            f"@@code\n{code}@@claim_age\n{claim_age}\n@@publish_result\n{publish_result}\n@@log\n{text}")
+    iterations = "".join([l for l in log_lines if l.startswith("Total iterations")][-1:])
+    return (f"@@exit_code\n{exit_code}\n@@alive\n{alive}\n@@config\n{config_text(time_end_s, max_iter=max_iter)}\n"
+            f"@@code\n{code}@@iterations\n{iterations}@@claim_age\n{claim_age}\n"
+            f"@@publish_result\n{publish_result}\n@@log\n{text}")

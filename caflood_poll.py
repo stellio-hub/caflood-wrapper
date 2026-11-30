@@ -136,6 +136,8 @@ for d in */; do
   echo
   echo @@code
   grep -a '^CODE:' "$d/output.log" 2>/dev/null
+  echo @@iterations
+  grep -a '^Total iterations' "$d/output.log" 2>/dev/null | tail -n 1
   echo @@claim_age
   if [ -f "$d/{claim}" ]; then echo $(( $(date +%s) - $(stat -c %Y "$d/{claim}") )); fi
   echo @@publish_result

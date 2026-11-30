@@ -59,8 +59,8 @@ boundsWgs84 and cornersWgs84 (clockwise from top-left, MapLibre image-source
 order), timeEndS, then per variable (waterDepth, waterVelocity) a unit, a
 "peak" URL and "frames" [{t, url}] sorted by t; floodArrivalTime {unit, url};
 timeSeries {points_<VAR>: {url}}. Next to it in "output": qualityCode
-(CAFLOOD's CODE 0/1/2/4) and warnings (quality code meaning, unrecognised
-output files).
+(CAFLOOD's CODE 0/1/2/4) and warnings (quality code meaning, run stopped
+before Time End, unrecognised output files).
 
 Environment: STELLIO_* (token), FILE_STORAGE_URL, FILE_STORAGE_OUTPUT_BUCKET,
 CAFLOOD_SSH_* and CAFLOOD_RUNS_DIR - see caflood_common.py. Dependencies:
@@ -106,6 +106,7 @@ from caflood_status import (
     RESULT_FILE,
     compact,
     failure_update,
+    iteration_stats,
     service_execution_id,
     success_update,
 )
@@ -114,7 +115,9 @@ DEFAULT_OUTPUT_BUCKET = "urbaquantum-caflood-outputs-rasters"
 UPLOAD_WORKERS = 6
 UINT16_SCALE = 0.001  # mm (depth) / mm/s (speed)
 PUBLISH_GIVE_UP_S = 3600  # report a failure once publishing has kept failing this long
-QUALITY_CODE_FILE = "quality_code"
+# Lines grepped out of output.log on the VM (the log itself can be large):
+# the quality "CODE:" and the last "Total iterations" line.
+LOG_SUMMARY_FILE = "log_summary"
 
 _RASTER = re.compile(
     r"_raster_(?P<var>WD|VEL)(?P<speed>_V)?_(?P<t>PEAK|\d+(?:\.\d+)?)(?:\.asc)?$"
@@ -129,13 +132,14 @@ _VARIABLES = {
 }
 
 # Remote: run folder outputs + metadata as a gzipped tar on stdout. The
-# quality "CODE:" line is extracted from output.log first (the log itself
-# can be large).
+# LOG_SUMMARY_FILE lines are extracted from output.log first.
 _FETCH_SCRIPT = """\
 cd {run_dir} || exit 3
-(grep -a '^CODE:' output.log 2>/dev/null || true) > {code_file}
+{{ grep -a '^CODE:' output.log
+  grep -a '^Total iterations' output.log | tail -n 1
+}} > {summary_file} 2>/dev/null
 {{ find output_dir -maxdepth 1 -type f \\( -name '*.asc' -o -name '*.csv' \\) ! -name '*_A_*' -print0
-  printf 'config.csv\\0{code_file}\\0'
+  printf 'config.csv\\0{summary_file}\\0'
   [ -f job.json ] && printf 'job.json\\0'
 }} | tar czf - --null -T -
 """
@@ -163,7 +167,7 @@ def fetch_remote_run(folder: str, dest: Path) -> Path:
     check_folder_name(folder)
     settings = ssh_settings()
     run_dir = f"{settings['runs_dir']}/{folder}"
-    script = _FETCH_SCRIPT.format(run_dir=shlex.quote(run_dir), code_file=QUALITY_CODE_FILE)
+    script = _FETCH_SCRIPT.format(run_dir=shlex.quote(run_dir), summary_file=LOG_SUMMARY_FILE)
     # stderr to a file, not a pipe: see caflood_common.run_ssh (ControlPersist).
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(ssh_argv(settings, script), stdout=subprocess.PIPE, stderr=err)
@@ -194,16 +198,20 @@ def _safe_extract(tar: tarfile.TarFile, dest: Path) -> None:
             tar.extract(member, dest)
 
 
-def read_quality_code(run_dir: Path) -> int | None:
-    """CAFLOOD's CODE: from the extracted quality_code file (remote fetch) or
-    straight from output.log (local run folder)."""
-    for name in (QUALITY_CODE_FILE, "output.log"):
+def read_log_summary(run_dir: Path) -> str:
+    """The extracted LOG_SUMMARY_FILE (remote fetch), else output.log itself
+    (local run folder)."""
+    for name in (LOG_SUMMARY_FILE, "output.log"):
         path = run_dir / name
         if path.is_file():
-            m = _CODE_LINE.search(path.read_text(errors="replace"))
-            if m:
-                return int(m.group(1))
-    return None
+            return path.read_text(errors="replace")
+    return ""
+
+
+def read_quality_code(run_dir: Path) -> int | None:
+    """CAFLOOD's CODE: line, from read_log_summary()."""
+    m = _CODE_LINE.search(read_log_summary(run_dir))
+    return int(m.group(1)) if m else None
 
 
 # --------------------------------------------------------------------------
@@ -396,6 +404,11 @@ def publish(run_dir: Path, work_dir: Path, uploader: Uploader, crs_override: str
         warnings.append("No CAFLOOD quality code (CODE:) found in output.log")
     elif quality_code in QUALITY_CODE_WARNINGS:
         warnings.append(QUALITY_CODE_WARNINGS[quality_code])
+    config_path = run_dir / "config.csv"
+    config_text = config_path.read_text(errors="replace") if config_path.is_file() else ""
+    stopped_early = iteration_stats(config_text, read_log_summary(run_dir)).get("stoppedEarly")
+    if stopped_early:
+        warnings.append(stopped_early)
     if ignored:
         warnings.append(f"{len(ignored)} output file(s) not recognised and not published: {ignored[:5]}")
     return compact({"manifestUrl": manifest_url, "manifest": manifest, "qualityCode": quality_code,

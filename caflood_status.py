@@ -32,6 +32,11 @@ Decision table ("state"):
                                inferred from output.log only (cannot detect
                                a crash)
 
+Iterations: the last "Total iterations = N Simulation time (MIN) = X" line
+gives "iterations" and "averageDtS" (X*60 / N); a completed run whose last
+line is well short of Time End, or at Max Iterations, gets a warning
+(iteration_stats): CAFLOOD stops silently at Max Iterations.
+
 Progress: the main loop logs "Simulation time (MIN) = X" every output
 period, so simulation progress = X*60 / Time End. Post-processing then
 writes every snapshot in time order ("Write Raster Grid: <path>_<t>"), so
@@ -41,11 +46,12 @@ simulation / postprocessing / done; "code" is CAFLOOD's quality flag
 (0 / 2 / 4).
 
 Inputs (parse_bundle / read_dir): the "exit_code", "alive" (yes / no /
-nopid), "config", "code", "claim_age" (seconds since the publishing claim,
-or empty), "publish_result" (saved final update, or empty) and "log" parts
-of a run folder. "log" is only the
-last LOG_TAIL_BYTES of output.log; "code" is the "CODE:" line grepped from
-the whole log, since post-processing output can push it out of the tail.
+nopid), "config", "code", "iterations", "claim_age" (seconds since the
+publishing claim, or empty), "publish_result" (saved final update, or
+empty) and "log" parts of a run folder. "log" is only the
+last LOG_TAIL_BYTES of output.log; "code" is the "CODE:" line and
+"iterations" the last "Total iterations" line grepped from the whole log,
+since post-processing output can push them out of the tail.
 """
 
 from __future__ import annotations
@@ -75,6 +81,15 @@ CLAIM_TIMEOUT_S = 3600  # a claim older than this is a crashed publisher
 SIMULATION_WEIGHT = 0.95
 
 _SIM_TIME = re.compile(r"Simulation time \(MIN\) = ([0-9.eE+-]+)")
+# Console block written every Output Period of simulated time, e.g.
+#   Total iterations = 88536 Simulation time (MIN) = 2160 Last DT = 5
+_ITERATIONS = re.compile(
+    r"^Total iterations = (\d+) Simulation time \(MIN\) = ([0-9.eE+-]+)", re.MULTILINE
+)
+# CAFLOOD's default "Output Period" (console output), which the wrapper
+# doesn't set: the last console block of a complete run is at most this far
+# before Time End.
+CONSOLE_PERIOD_S = 300.0
 # Post-processing snapshot lines, e.g.
 #   Write Raster Grid: output_dir/<short>_raster_WD_124500
 #   Write Raster Grid: output_dir/<short>_raster_VEL_V_124500
@@ -109,7 +124,7 @@ class StatusInputError(Exception):
 # --------------------------------------------------------------------------
 
 
-_SECTIONS = ("exit_code", "alive", "config", "code", "claim_age", "publish_result", "log")
+_SECTIONS = ("exit_code", "alive", "config", "code", "iterations", "claim_age", "publish_result", "log")
 
 
 def parse_bundle(text: str) -> dict[str, str]:
@@ -127,7 +142,7 @@ def parse_bundle(text: str) -> dict[str, str]:
             f"status input is missing section(s) {missing} - run folder not found?"
         )
     parts = {name: "\n".join(lines) for name, lines in sections.items()}
-    for optional in ("code", "claim_age", "publish_result"):
+    for optional in ("code", "iterations", "claim_age", "publish_result"):
         parts.setdefault(optional, "")
     return parts
 
@@ -182,9 +197,14 @@ def read_dir(run_dir: Path) -> dict[str, str]:
             fh.seek(max(log_path.stat().st_size - LOG_TAIL_BYTES, 0))
             log = fh.read().decode(errors="replace")
     code = ""
+    iterations = ""
     if log_path.is_file():
         with log_path.open(errors="replace") as fh:
-            code = "\n".join(l.strip() for l in fh if l.startswith("CODE:"))
+            for line in fh:
+                if line.startswith("CODE:"):
+                    code = f"{code}\n{line.strip()}" if code else line.strip()
+                elif line.startswith("Total iterations"):
+                    iterations = line.strip()
     claim = run_dir / CLAIM_FILE
     claim_age = str(int(time.time() - claim.stat().st_mtime)) if claim.is_file() else ""
     return {
@@ -192,6 +212,7 @@ def read_dir(run_dir: Path) -> dict[str, str]:
         "alive": alive,
         "config": read("config.csv"),
         "code": code,
+        "iterations": iterations,
         "claim_age": claim_age,
         "publish_result": read(RESULT_FILE),
         "log": log,
@@ -223,6 +244,53 @@ def parse_time_end(config_text: str) -> float | None:
     if update_dt > 0:
         time_end = math.ceil(time_end / update_dt) * update_dt
     return time_end
+
+
+def last_iterations(text: str) -> tuple[int, float] | None:
+    """(total iterations, simulation time in s) of the last "Total
+    iterations" console line in `text`, or None."""
+    matches = _ITERATIONS.findall(text)
+    if not matches:
+        return None
+    iterations, minutes = matches[-1]
+    try:
+        return int(iterations), float(minutes) * 60
+    except ValueError:
+        return None
+
+
+def iteration_stats(config_text: str, text: str) -> dict[str, Any]:
+    """Iteration figures of a run, from the last "Total iterations" line in
+    `text`: iterations, simulated time and average time step so far, and
+    whether the run stopped short of Time End. CAFLOOD stops silently at Max
+    Iterations and writes its outputs as if it had finished; it doesn't
+    always log its very last step, hence the CONSOLE_PERIOD_S margin."""
+    last = last_iterations(text)
+    if last is None:
+        return {}
+    iterations, sim_time_s = last
+    stats: dict[str, Any] = {
+        "iterations": iterations,
+        "loggedSimulationTimeS": sim_time_s,
+        "averageDtS": round(sim_time_s / iterations, 4) if iterations else None,
+    }
+    time_end = parse_time_end(config_text)
+    try:
+        max_iter = int(float(config_value(config_text, "Max Iterations") or ""))
+    except ValueError:
+        max_iter = None
+    # At the limit but at Time End too: the run did finish.
+    hit_limit = max_iter is not None and iterations >= max_iter and not (time_end and sim_time_s >= time_end)
+    if hit_limit or (time_end and sim_time_s < time_end - CONSOLE_PERIOD_S):
+        stats["stoppedEarly"] = (
+            f"CAFLOOD stopped at about {sim_time_s / 3600:.2f} h of {time_end / 3600:.2f} h "
+            f"simulated ({iterations:,} iterations"
+            + (f", Max Iterations = {max_iter:,} reached" if hit_limit else "")
+            + "): results after that time are missing"
+            if time_end else
+            f"CAFLOOD reached Max Iterations ({max_iter:,}): results may be incomplete"
+        )
+    return stats
 
 
 def service_execution_id(folder: str, config_text: str) -> str:
@@ -330,6 +398,11 @@ def determine_status(parts: dict[str, str]) -> dict[str, Any]:
     }
     if time_end is None:
         status["warnings"].append("No 'Time End' in config.csv: progress unavailable")
+    # The "iterations" section is the last such line of the whole log (the
+    # tail can be all post-processing); the tail is enough while running.
+    stats = iteration_stats(parts["config"], parts.get("iterations") or parts["log"])
+    status["iterations"] = stats.get("iterations")
+    status["averageDtS"] = stats.get("averageDtS")
 
     def fail(reason: str | None) -> None:
         status["state"] = "failed"
@@ -343,6 +416,8 @@ def determine_status(parts: dict[str, str]) -> dict[str, Any]:
             status.update(state="completed", phase="done", progress=1.0, simulationProgress=1.0, simulationTimeS=time_end)
             if info["code"] is None:
                 status["warnings"].append("Run completed but no quality 'CODE:' found in the log tail")
+            if stats.get("stoppedEarly"):
+                status["warnings"].append(stats["stoppedEarly"])
         else:
             reason = _SIGNALS.get(exit_code)
             fail(f"cafloodpro {reason}" if reason else (None if info["errors"] else f"cafloodpro exited with code {exit_code}"))

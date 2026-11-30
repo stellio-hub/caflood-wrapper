@@ -263,6 +263,37 @@ class DemGrid:
             )
         return value
 
+    def median_slope_percent(self) -> float | None:
+        """Median terrain slope of the DEM, in %: the magnitude of the
+        elevation gradient (central differences, one-sided on the edges)
+        over the cells whose neighbours are all valid - NODATA cells and
+        their neighbours are left out. None if no cell qualifies (grid
+        smaller than 2 x 2, or all NODATA).
+
+        The median, not the mean: on DEMs that include buildings the walls
+        (10-20 % of the cells, slopes of hundreds of %) multiply the mean by
+        5 or more, while the median stays at the street / terrain slope. On
+        natural terrain both are about the same.
+
+        Read with rasterio (GDAL's AAIGrid driver): fast on DEMs of tens of
+        MB, where parsing the text in Python would take long.
+        """
+        import numpy as np
+        import rasterio
+
+        if self.nrows < 2 or self.ncols < 2:
+            return None
+        with rasterio.open(self.path) as ds:
+            z = ds.read(1, masked=True).astype("float64").filled(np.nan)
+        if self.nodata is not None:
+            z[z == self.nodata] = np.nan
+        dz_dy, dz_dx = np.gradient(z, self.cellsize)
+        slope = np.hypot(dz_dx, dz_dy)
+        valid = slope[np.isfinite(slope)]
+        if valid.size == 0:
+            return None
+        return float(np.median(valid)) * 100.0
+
 
 class CoordinateTransformer:
     """NGSI-LD GeoProperties are always WGS84 lon/lat (GeoJSON order);

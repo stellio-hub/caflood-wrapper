@@ -106,6 +106,27 @@ def test_quality_code_and_warnings(run_dir, tmp_path):
     assert any("2 output file(s) not recognised" in w for w in result["warnings"])  # the _A_ angle grids
 
 
+@pytest.mark.parametrize("summary_file", ["output.log", caflood_publish.LOG_SUMMARY_FILE])
+def test_run_stopped_before_time_end_is_a_warning(run_dir, tmp_path, summary_file):
+    # Time End 1800 s; the last console block is at 900 s (Max Iterations hit).
+    (run_dir / summary_file).write_text(
+        "Total iterations = 9000 Simulation time (MIN) = 15 Last DT = 0.1\nCODE: 0\n")
+    work = tmp_path / "cog"
+    work.mkdir()
+    result = publish(run_dir, work, FakeUploader(), None)
+    assert result["qualityCode"] == 0
+    assert any("stopped at about 0.25 h of 0.50 h" in w for w in result["warnings"])
+
+
+def test_complete_run_has_no_stopped_warning(run_dir, tmp_path):
+    (run_dir / "output.log").write_text(
+        "Total iterations = 18000 Simulation time (MIN) = 30 Last DT = 0.1\nCODE: 0\n")
+    work = tmp_path / "cog"
+    work.mkdir()
+    result = publish(run_dir, work, FakeUploader(), None)
+    assert not any("stopped" in w for w in result["warnings"])
+
+
 def test_missing_quality_code_is_a_warning(run_dir, tmp_path):
     work = tmp_path / "cog"
     work.mkdir()

@@ -85,6 +85,42 @@ def test_quality_code_found_even_outside_log_tail():
     assert s["code"] == 0
 
 
+# --- iterations / runs stopped before Time End (CAFLOOD stops silently at Max Iterations)
+
+def test_iterations_and_average_dt():
+    s = status(exit_code="0", alive="no", log_lines=LOG)
+    assert (s["iterations"], s["averageDtS"], s["warnings"]) == (36000, 0.1, [])
+    running = status(alive="yes", log_lines=LOG[:CUTS["mid_simulation"]])
+    assert (running["iterations"], running["averageDtS"]) == (18000, 0.1)
+
+
+def test_completed_run_stopped_halfway_is_a_warning():
+    # Max Iterations reached between two console blocks: the log just stops
+    # at mid-run, then CAFLOOD writes its outputs and exits 0.
+    log = LOG[:CUTS["mid_simulation"]] + LOG[CUTS["mid_simulation"] + 5 * 2:]
+    s = status(exit_code="0", alive="no", log_lines=log)
+    assert s["state"] == "completed"
+    assert any("stopped at about 0.50 h of 1.00 h" in w for w in s["warnings"])
+
+
+def test_completed_run_at_max_iterations_is_a_warning():
+    # The run stops at Max Iterations; its last console block is at 2700 s.
+    log = LOG[:CUTS["mid_simulation"] + 5] + LOG[CUTS["mid_simulation"] + 10:]
+    s = status(exit_code="0", alive="no", log_lines=log, max_iter=27000)
+    assert any("Max Iterations = 27,000 reached" in w for w in s["warnings"])
+
+
+def test_max_iterations_reached_exactly_at_time_end_is_fine():
+    s = status(exit_code="0", alive="no", log_lines=LOG, max_iter=36000)
+    assert s["warnings"] == []
+
+
+def test_iterations_found_even_outside_log_tail():
+    padding = ["Write Raster Grid: output_dir/x_raster_WD_1\n"] * 2000  # > 64 KB of post-processing
+    s = status(exit_code="0", alive="no", log_lines=LOG + padding)
+    assert s["iterations"] == 36000 and s["warnings"] == []
+
+
 def test_died_without_exit_code():
     s = status(alive="no", log_lines=LOG[:CUTS["mid_simulation"]])
     assert s["state"] == "failed" and "no longer running" in s["error"]
@@ -258,6 +294,7 @@ def test_read_dir_reports_claim_age_and_saved_result(tmp_path):
     (tmp_path / "run" / RESULT_FILE).write_text('{"executionStatus": "success", "progress": 1}')
     parts = read_dir(tmp_path / "run")
     assert 0 <= int(parts["claim_age"]) < 60
+    assert parts["iterations"].startswith("Total iterations = 36000 ")  # the last one
     assert poll_entry("run", parts)["action"] == "finalize"
 
 
