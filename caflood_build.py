@@ -35,7 +35,7 @@ grids (Raster VEL Vector false) instead of the much larger CSV point cloud;
 3 decimals in rasters; Update DT 60 s (CAFLOOD's maximum); Max Iterations
 100,000,000; open boundary. Tuning (Alpha, Max/Min DT, roughness, Slope
 Tolerance) uses DEFAULT_TUNING and a Slope Tolerance derived from the DEM's
-mean slope, each overridable by the optional input.tuningConfig
+median slope, each overridable by the optional input.tuningConfig
 (resolve_tuning).
 
 Contract with NiFi
@@ -121,7 +121,7 @@ MAX_ITERATIONS = 100_000_000
 
 # Slope Tolerance (%): cells whose water-surface slope is below it are left
 # out of the time-step computation (higher = larger dt, faster, noisier).
-# Default: a tenth of the DEM's mean slope, but never below CAFLOOD's own
+# Default: a tenth of the DEM's median slope, but never below CAFLOOD's own
 # default (what every run used before), so a flat DEM is not made slower.
 CAFLOOD_DEFAULT_SLOPE_TOL = 0.1
 SLOPE_TOL_FRACTION = 0.1
@@ -166,13 +166,13 @@ class BuildResult:
 
 
 def default_slope_tolerance(dem: DemGrid) -> tuple[float, float | None]:
-    """(Slope Tolerance in %, mean DEM slope in % or None): a tenth of the
-    mean terrain slope, as the CAFLOOD developers suggest as a starting
-    point, floored at CAFLOOD's own default."""
-    mean_slope = dem.mean_slope_percent()
-    if mean_slope is None:
+    """(Slope Tolerance in %, median DEM slope in % or None): a tenth of the
+    terrain slope (the CAFLOOD developers suggest the mean as a starting
+    point; the median resists building walls), floored at CAFLOOD's own default."""
+    median_slope = dem.median_slope_percent()
+    if median_slope is None:
         return CAFLOOD_DEFAULT_SLOPE_TOL, None
-    return max(round(mean_slope * SLOPE_TOL_FRACTION, 3), CAFLOOD_DEFAULT_SLOPE_TOL), mean_slope
+    return max(round(median_slope * SLOPE_TOL_FRACTION, 3), CAFLOOD_DEFAULT_SLOPE_TOL), median_slope
 
 
 def _number(key: str, value: Any) -> float:
@@ -193,7 +193,7 @@ def resolve_tuning(tuning_config: Any, dem: DemGrid) -> tuple[dict[str, Any], li
     Tolerance, overridden key by key by tuningConfig (missing / null keys keep
     the default). Returns (tuning, warnings); raises InputResolutionError on
     an invalid value. tuning also records where Slope Tolerance came from
-    ("slope_tol_source", "dem_mean_slope") for job.json."""
+    ("slope_tol_source", "dem_median_slope") for job.json."""
     if tuning_config in (None, "", {}):
         tuning_config = {}
     if not isinstance(tuning_config, dict):
@@ -211,13 +211,13 @@ def resolve_tuning(tuning_config: Any, dem: DemGrid) -> tuple[dict[str, Any], li
     tuning.update(overrides)
 
     if "slope_tol" in overrides:
-        tuning.update(slope_tol_source="tuningConfig", dem_mean_slope=None)
+        tuning.update(slope_tol_source="tuningConfig", dem_median_slope=None)
     else:
-        slope_tol, mean_slope = default_slope_tolerance(dem)
-        tuning.update(slope_tol=slope_tol, slope_tol_source="dem", dem_mean_slope=mean_slope)
-        if mean_slope is None:
+        slope_tol, median_slope = default_slope_tolerance(dem)
+        tuning.update(slope_tol=slope_tol, slope_tol_source="dem", dem_median_slope=median_slope)
+        if median_slope is None:
             warnings.append(
-                f"Could not compute the DEM's mean slope: Slope Tolerance = "
+                f"Could not compute the DEM's median slope: Slope Tolerance = "
                 f"{CAFLOOD_DEFAULT_SLOPE_TOL} % (CAFLOOD's default)"
             )
 
@@ -455,8 +455,8 @@ def _tuning_summary(tuning: dict[str, Any]) -> dict[str, Any]:
     summary = {src: tuning[dest] for src, dest in _TUNING_CONFIG_KEYS.items()}
     summary["maxIterations"] = MAX_ITERATIONS
     summary["slopeToleranceSource"] = tuning["slope_tol_source"]
-    if tuning.get("dem_mean_slope") is not None:
-        summary["demMeanSlopePercent"] = round(tuning["dem_mean_slope"], 3)
+    if tuning.get("dem_median_slope") is not None:
+        summary["demMedianSlopePercent"] = round(tuning["dem_median_slope"], 3)
     return summary
 
 

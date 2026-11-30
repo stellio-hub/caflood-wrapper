@@ -89,9 +89,10 @@ def test_config_csv(tmp_path, dem_path, execution):
 
 
 # Test DEM: elevation = row * 100 + col on 5 m cells -> gradient (0.2, 20),
-# mean slope hypot(0.2, 20) = 2000.1 %, default Slope Tolerance a tenth of it.
-MEAN_SLOPE = math.hypot(0.2, 20) * 100
-SLOPE_TOL = round(MEAN_SLOPE / 10, 3)
+# slope hypot(0.2, 20) = 2000.1 % everywhere (so its median), default Slope
+# Tolerance a tenth of it.
+MEDIAN_SLOPE = math.hypot(0.2, 20) * 100
+SLOPE_TOL = round(MEDIAN_SLOPE / 10, 3)
 
 
 def tuning_of(tmp_path, execution, tuning_config):
@@ -100,8 +101,15 @@ def tuning_of(tmp_path, execution, tuning_config):
     return read_rows(result.work_dir / "config.csv"), result
 
 
-def test_mean_slope_of_the_dem(dem_path):
-    assert DemGrid.from_asc(dem_path).mean_slope_percent() == pytest.approx(MEAN_SLOPE)
+def test_median_slope_of_the_dem(dem_path):
+    assert DemGrid.from_asc(dem_path).median_slope_percent() == pytest.approx(MEDIAN_SLOPE)
+
+
+def test_median_slope_ignores_building_walls(tmp_path):
+    # 10 % slope towards the east, with a 20 m high building of 3 x 3 cells.
+    rows = [[c * 0.5 + (20.0 if 3 <= r <= 5 and 3 <= c <= 5 else 0.0) for c in range(12)] for r in range(12)]
+    dem = DemGrid.from_asc(write_asc(tmp_path / "town.asc", rows, xll=0, yll=0, cellsize=5, nodata=-9999))
+    assert dem.median_slope_percent() == pytest.approx(10.0)
 
 
 def test_slope_tolerance_floor_and_undefined_slope(tmp_path):
@@ -123,7 +131,7 @@ def test_tuning_config_overrides_key_by_key(tmp_path, dem_path, execution):
     assert result.warnings == []
     job = json.loads((result.work_dir / "job.json").read_text())
     assert job["tuning"]["slopeToleranceSource"] == "tuningConfig"
-    assert "demMeanSlopePercent" not in job["tuning"]
+    assert "demMedianSlopePercent" not in job["tuning"]
 
 
 def test_tuning_config_ignored_and_unknown_keys_warn(tmp_path, dem_path, execution):
@@ -184,7 +192,7 @@ def test_job_json(tmp_path, dem_path, execution):
         "crs": "EPSG:2154", "timeEndS": 129600.0,
         "tuning": {"alpha": 0.1, "maxDt": 5.0, "minDt": 0.1, "roughnessGlobal": 0.03,
                    "slopeTolerance": SLOPE_TOL, "maxIterations": 100_000_000,
-                   "slopeToleranceSource": "dem", "demMeanSlopePercent": round(MEAN_SLOPE, 3)},
+                   "slopeToleranceSource": "dem", "demMedianSlopePercent": round(MEDIAN_SLOPE, 3)},
     }
 
 

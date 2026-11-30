@@ -263,12 +263,17 @@ class DemGrid:
             )
         return value
 
-    def mean_slope_percent(self) -> float | None:
-        """Mean terrain slope of the DEM, in %: the magnitude of the
-        elevation gradient (central differences, one-sided on the edges),
-        averaged over the cells whose neighbours are all valid - NODATA cells
-        and their neighbours are left out. None if no cell qualifies (grid
+    def median_slope_percent(self) -> float | None:
+        """Median terrain slope of the DEM, in %: the magnitude of the
+        elevation gradient (central differences, one-sided on the edges)
+        over the cells whose neighbours are all valid - NODATA cells and
+        their neighbours are left out. None if no cell qualifies (grid
         smaller than 2 x 2, or all NODATA).
+
+        The median, not the mean: on DEMs that include buildings the walls
+        (10-20 % of the cells, slopes of hundreds of %) multiply the mean by
+        5 or more, while the median stays at the street / terrain slope. On
+        natural terrain both are about the same.
 
         Read with rasterio (GDAL's AAIGrid driver): fast on DEMs of tens of
         MB, where parsing the text in Python would take long.
@@ -287,7 +292,7 @@ class DemGrid:
         valid = slope[np.isfinite(slope)]
         if valid.size == 0:
             return None
-        return float(valid.mean()) * 100.0
+        return float(np.median(valid)) * 100.0
 
 
 class CoordinateTransformer:

@@ -365,18 +365,24 @@ the CAFLOOD developers (#8431 (CAFlood time-step parameters)):
 
 | `tuningConfig` key | `config.csv` row              | Default                                                                                   | Allowed       |
 | ------------------ | ----------------------------- | ----------------------------------------------------------------------------------------- | ------------- |
-| `slopeTolerance`   | `Slope Tolerance (%)`         | a tenth of the DEM's mean slope (in %), at least 0.1 (CAFLOOD's own default)              | ≥ 0           |
+| `slopeTolerance`   | `Slope Tolerance (%)`         | a tenth of the DEM's median slope (in %), at least 0.1 (CAFLOOD's own default)            | ≥ 0           |
 | `alpha`            | `Alpha (Fraction DT 0.0-1.0)` | 0.1 (benchmark cases of the original paper)                                               | 0.01 to 1     |
 | `minDt`            | `Min DT (seconds)`            | 0.1                                                                                       | > 0, ≤ `maxDt` |
 | `maxDt`            | `Max DT (seconds)`            | 5                                                                                         | ≤ 60          |
 | `roughnessGlobal`  | `Roughness Global`            | 0.03 (Manning's n)                                                                        | > 0           |
 
 - **Slope Tolerance** is the main runtime / accuracy trade-off: higher means
-  larger steps and faster runs, with slightly noisier results. The mean
-  slope is the elevation gradient averaged over the cells whose neighbours
-  aren't NODATA. Examples: the Menton test DEMs (mean slope 41 to 48 %) give
-  4.1 to 4.8 %; `test8DEMFinal.asc` (5.3 %) gives 0.53 %, close to the 0.528 %
-  of CAFLOOD's own benchmark setup for that case.
+  larger steps and faster runs, with slightly noisier results. The slope
+  is the elevation gradient of each cell whose neighbours aren't NODATA.
+- **Median, not mean:** the CAFLOOD developers suggest a tenth of the
+  *average* slope, but on DEMs that include buildings the walls (10-20 % of
+  the cells, slopes of hundreds of %) multiply the mean by 5 or more: on
+  Noisy-le-Grand 2 m with buildings, mean 53.7 % but median 8.9 % (terrain
+  only: 7.4 %). On natural terrain both are about the same (Menton, Sospel,
+  Castellar: median 49 to 62 %, tolerance 4.9 to 6.2 %). On gentle terrain
+  the median is lower than the mean, so the tolerance is on the accurate
+  side: `test8DEMFinal.asc` gets 0.29 % where CAFLOOD's own benchmark setup
+  uses 0.528 % (a tenth of its mean slope).
 - **Alpha** near 0 would pin the step to `Min DT` for the whole run.
 - **Each key is optional,** and so is `tuningConfig`: a missing or `null` key
   keeps its default. Values are numbers (numeric strings are accepted).
@@ -460,7 +466,7 @@ Min DT (seconds),0.1
 Update DT (seconds),60.0
 Alpha (Fraction DT 0.0-1.0),0.1
 Max Iterations,100000000
-Slope Tolerance (%),4.82
+Slope Tolerance (%),5.134
 Roughness Global,0.03
 Boundary Ele (Hi/Closed-Lo/Open),-10000.0
 Elevation ASCII,dem.asc
@@ -490,16 +496,16 @@ georeference the outputs; `tuning` is there for provenance only:
     "maxDt": 5.0,
     "minDt": 0.1,
     "roughnessGlobal": 0.03,
-    "slopeTolerance": 4.82,
+    "slopeTolerance": 5.134,
     "maxIterations": 100000000,
     "slopeToleranceSource": "dem",
-    "demMeanSlopePercent": 48.2
+    "demMedianSlopePercent": 51.342
   }
 }
 ```
 
 `slopeToleranceSource` is `dem` (computed) or `tuningConfig` (given by the
-user, and then without `demMeanSlopePercent`).
+user, and then without `demMedianSlopePercent`).
 
 ---
 
@@ -974,7 +980,7 @@ rasters. Stellio and S3 are replaced by fakes. They cover:
 - both payload shapes, input resolution, ISO durations, timeframes;
 - point → one-cell zone, polygon → area, water depth + ground elevation;
 - the whole job folder and `config.csv`;
-- tuning: DEM mean slope and Slope Tolerance default, overrides key by key,
+- tuning: DEM median slope (building walls ignored) and Slope Tolerance default, overrides key by key,
   null / ignored / unknown keys, every invalid value;
 - every status scenario and the progress values;
 - iterations and average time step, runs stopped before Time End;
