@@ -394,6 +394,18 @@ the CAFLOOD developers (#8431 (CAFlood time-step parameters)):
   one 5 m cell (dev test "Niagara falls"), the step stayed at 0.1 s for the
   whole run (`Last DT = 0.1`, 71,904 iterations for 2 h), so alpha and Slope
   Tolerance changed neither the run time nor the results.
+- **Measured on dev** (Menton vallée du Carei, 5 m, 47,000 cells, 25 m³/s
+  point inflow, 2 h simulated):
+
+  | Alpha | Slope Tolerance           | Iterations | Average dt | Peak depth vs. first row       |
+  | ----- | ------------------------- | ---------- | ---------- | ------------------------------ |
+  | 0.7   | 0.1 % (former behaviour)  | 62,662     | 0.115 s    | (reference)                    |
+  | 0.7   | 5.19 % (automatic)        | 43,331     | 0.166 s    | ≤ 4 mm, arrival times ± 12 s   |
+  | 0.1   | 5.19 % (automatic)        | 51,359     | 0.140 s    | ≤ 5 mm, arrival times ± 6 s    |
+
+  The automatic tolerance saves 31 % of the iterations at no visible cost in
+  accuracy; alpha 0.1 costs 18 % more iterations than 0.7 for the same
+  results (95th-percentile differences shown).
 - **Each key is optional,** and so is `tuningConfig`: a missing or `null` key
   keeps its default. Values are numbers (numeric strings are accepted).
 - **Any value outside its range fails the build** (exit 1) with the list of
