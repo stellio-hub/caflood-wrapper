@@ -32,9 +32,11 @@ Name" (read back by caflood_poll.py).
 
 Fixed CAFLOOD settings: model WCA2Dv2; velocity written as speed / angle
 grids (Raster VEL Vector false) instead of the much larger CSV point cloud;
-3 decimals in rasters. Tuning (Alpha, Max/Min DT, roughness, boundary
-elevation...) comes from the optional input.tuningConfig, else
-DEFAULT_TUNING (with a warning). Update DT is 60 s (CAFLOOD's maximum).
+3 decimals in rasters; Update DT 60 s (CAFLOOD's maximum); Max Iterations
+100,000,000; open boundary. Tuning (Alpha, Max/Min DT, roughness, Slope
+Tolerance) uses DEFAULT_TUNING and a Slope Tolerance derived from the DEM's
+mean slope, each overridable by the optional input.tuningConfig
+(resolve_tuning).
 
 Contract with NiFi
   stdin   notification JSON (augmented input, or envelope) - flowfile content
@@ -52,11 +54,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import shutil
 import sys
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import requests
@@ -95,15 +99,36 @@ log = logging.getLogger("caflood_build")
 # Building the CAFLOOD job folder from a ServiceExecution
 # --------------------------------------------------------------------------
 
-# Fallback values used for any tuning key that input.tuningConfig omits (or
-# when tuningConfig is absent entirely) - a warning names the defaulted keys.
+# Tuning parameters (#8431, advice of the CAFLOOD developers). Each one can be
+# overridden by the optional input.tuningConfig ("Advanced settings" of the
+# frontend), key by key; a missing or null key keeps the default.
+#   alpha    limits dt from the flow velocity; 0.1 as in the benchmark cases
+#            of the original paper. Near 0 the model stays at Min DT.
+#   max_dt / min_dt  bounds of the adaptive time step.
+#   roughness_global Manning's n.
+# Slope Tolerance has no fixed default: see default_slope_tolerance().
 DEFAULT_TUNING = dict(
-    alpha=0.7,
+    alpha=0.1,
     max_dt=5.0,
     min_dt=0.1,
-    max_iter=2_000_000,
     roughness_global=0.03,
 )
+
+# Fixed, not overridable. CAFLOOD stops silently at Max Iterations and writes
+# its outputs as if the run had finished: keep it out of reach (the previous
+# 2,000,000 cut long runs halfway).
+MAX_ITERATIONS = 100_000_000
+
+# Slope Tolerance (%): cells whose water-surface slope is below it are left
+# out of the time-step computation (higher = larger dt, faster, noisier).
+# Default: a tenth of the DEM's mean slope, but never below CAFLOOD's own
+# default (what every run used before), so a flat DEM is not made slower.
+CAFLOOD_DEFAULT_SLOPE_TOL = 0.1
+SLOPE_TOL_FRACTION = 0.1
+
+# Bounds of the overridable values. Alpha near 0 pins dt to Min DT for the
+# whole run; Max DT is capped by Update DT inside CAFLOOD anyway.
+ALPHA_RANGE = (0.01, 1.0)
 
 # Boundary Ele is always very negative to get an open boundary: CAFLOOD
 # never drains the boundary ring, so its cells must be deep enough to absorb
@@ -116,13 +141,18 @@ DEFAULT_OUTPUT_PERIOD_S = 300.0
 # CAFLOOD caps Update DT at 60 s anyway (DOCUMENTATION.md 5.2).
 UPDATE_DT_S = 60.0
 
-# input.tuningConfig key -> DEFAULT_TUNING/write_setup_csv key.
+# input.tuningConfig key -> tuning key (DEFAULT_TUNING / write_setup_csv).
 _TUNING_CONFIG_KEYS = {
     "alpha": "alpha",
     "maxDt": "max_dt",
     "minDt": "min_dt",
-    "maxIteration": "max_iter",
     "roughnessGlobal": "roughness_global",
+    "slopeTolerance": "slope_tol",
+}
+# Accepted in older payloads but ignored (with a warning).
+_IGNORED_TUNING_KEYS = {
+    "maxIteration": f"Max Iterations is fixed to {MAX_ITERATIONS:,}",
+    "boundaryElevation": f"Boundary Ele is always {BOUNDARY_ELE}",
 }
 
 
@@ -132,6 +162,92 @@ class BuildResult:
     zip_path: Path
     files: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    tuning: dict[str, Any] = field(default_factory=dict)
+
+
+def default_slope_tolerance(dem: DemGrid) -> tuple[float, float | None]:
+    """(Slope Tolerance in %, mean DEM slope in % or None): a tenth of the
+    mean terrain slope, as the CAFLOOD developers suggest as a starting
+    point, floored at CAFLOOD's own default."""
+    mean_slope = dem.mean_slope_percent()
+    if mean_slope is None:
+        return CAFLOOD_DEFAULT_SLOPE_TOL, None
+    return max(round(mean_slope * SLOPE_TOL_FRACTION, 3), CAFLOOD_DEFAULT_SLOPE_TOL), mean_slope
+
+
+def _number(key: str, value: Any) -> float:
+    """A tuningConfig value as a finite float (numbers or numeric strings)."""
+    if isinstance(value, bool):
+        raise InputResolutionError(f"tuningConfig.{key} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise InputResolutionError(f"tuningConfig.{key} must be a number, got {value!r}") from None
+    if not math.isfinite(number):
+        raise InputResolutionError(f"tuningConfig.{key} must be a finite number, got {value!r}")
+    return number
+
+
+def resolve_tuning(tuning_config: Any, dem: DemGrid) -> tuple[dict[str, Any], list[str]]:
+    """Tuning values for config.csv: DEFAULT_TUNING + the DEM-derived Slope
+    Tolerance, overridden key by key by tuningConfig (missing / null keys keep
+    the default). Returns (tuning, warnings); raises InputResolutionError on
+    an invalid value. tuning also records where Slope Tolerance came from
+    ("slope_tol_source", "dem_mean_slope") for job.json."""
+    if tuning_config in (None, "", {}):
+        tuning_config = {}
+    if not isinstance(tuning_config, dict):
+        raise InputResolutionError(
+            f"tuningConfig must be an object, got {type(tuning_config).__name__}"
+        )
+
+    warnings: list[str] = []
+    tuning: dict[str, Any] = dict(DEFAULT_TUNING)
+    overrides = {
+        dest: _number(src, tuning_config[src])
+        for src, dest in _TUNING_CONFIG_KEYS.items()
+        if tuning_config.get(src) is not None
+    }
+    tuning.update(overrides)
+
+    if "slope_tol" in overrides:
+        tuning.update(slope_tol_source="tuningConfig", dem_mean_slope=None)
+    else:
+        slope_tol, mean_slope = default_slope_tolerance(dem)
+        tuning.update(slope_tol=slope_tol, slope_tol_source="dem", dem_mean_slope=mean_slope)
+        if mean_slope is None:
+            warnings.append(
+                f"Could not compute the DEM's mean slope: Slope Tolerance = "
+                f"{CAFLOOD_DEFAULT_SLOPE_TOL} % (CAFLOOD's default)"
+            )
+
+    for key, reason in _IGNORED_TUNING_KEYS.items():
+        if key in tuning_config:
+            warnings.append(f"tuningConfig.{key} ignored: {reason}")
+    unknown = sorted(set(tuning_config) - set(_TUNING_CONFIG_KEYS) - set(_IGNORED_TUNING_KEYS))
+    if unknown:
+        warnings.append(
+            f"tuningConfig keys not recognised, ignored: {unknown} "
+            f"(known: {sorted(_TUNING_CONFIG_KEYS)})"
+        )
+
+    problems = []
+    low, high = ALPHA_RANGE
+    if not low <= tuning["alpha"] <= high:
+        problems.append(f"alpha = {tuning['alpha']} is outside [{low}, {high}]")
+    if tuning["min_dt"] <= 0:
+        problems.append(f"minDt = {tuning['min_dt']} must be > 0")
+    if tuning["max_dt"] > UPDATE_DT_S:
+        problems.append(f"maxDt = {tuning['max_dt']} must be <= {UPDATE_DT_S} (Update DT)")
+    if tuning["min_dt"] > tuning["max_dt"]:
+        problems.append(f"minDt = {tuning['min_dt']} must be <= maxDt = {tuning['max_dt']}")
+    if tuning["roughness_global"] <= 0:
+        problems.append(f"roughnessGlobal = {tuning['roughness_global']} must be > 0")
+    if tuning["slope_tol"] < 0:
+        problems.append(f"slopeTolerance = {tuning['slope_tol']} must be >= 0")
+    if problems:
+        raise InputResolutionError("Invalid tuningConfig: " + "; ".join(problems))
+    return tuning, warnings
 
 
 def build_caflood_job(
@@ -255,27 +371,15 @@ def build_caflood_job(
             files.append(filename)
 
     # --- tuning parameters ------------------------------------------------
-    # Optional input.tuningConfig overrides DEFAULT_TUNING key by key; any
-    # key it doesn't provide falls back to the default (and is warned about,
-    # since a mismatched default here silently changes simulation behaviour).
-    tuning = dict(DEFAULT_TUNING)
-    tuning_config = resolve_input(raw_input.get("tuningConfig"), stellio) if "tuningConfig" in raw_input else None
-    if tuning_config:
-        missing = []
-        for src_key, dest_key in _TUNING_CONFIG_KEYS.items():
-            if src_key in tuning_config:
-                tuning[dest_key] = tuning_config[src_key]
-            else:
-                missing.append(src_key)
-        if missing:
-            warnings.append(f"tuningConfig missing {missing}: using DEFAULT_TUNING for those keys")
-        if "boundaryElevation" in tuning_config:
-            warnings.append(f"tuningConfig.boundaryElevation ignored: Boundary Ele is always {BOUNDARY_ELE}")
-    else:
-        warnings.append(
-            "No tuningConfig in input: using DEFAULT_TUNING placeholders for Alpha/"
-            "Max-Min DT/Roughness"
-        )
+    # Defaults (DEM-derived Slope Tolerance included), overridden key by key
+    # by the optional input.tuningConfig - see resolve_tuning().
+    tuning_config = (
+        resolve_input(raw_input.get("tuningConfig"), stellio)
+        if "tuningConfig" in raw_input
+        else None
+    )
+    tuning, tuning_warnings = resolve_tuning(tuning_config, dem)
+    warnings.extend(tuning_warnings)
 
     # --- setup csv --------------------------------------------------------
     # Fixed name (not derived from the execution id): the CAFLOOD CLI takes
@@ -294,7 +398,8 @@ def build_caflood_job(
         max_dt=tuning["max_dt"],
         min_dt=tuning["min_dt"],
         update_dt=update_dt,
-        max_iter=tuning["max_iter"],
+        max_iter=MAX_ITERATIONS,
+        slope_tol=tuning["slope_tol"],
         dem_filename=dem_filename,
         rain_event_csvs=event_csvs["rain"],
         inflow_event_csvs=event_csvs["inflow"],
@@ -316,6 +421,9 @@ def build_caflood_job(
                 "studyAreaId": payload.entity_id,
                 "crs": str(crs),
                 "timeEndS": timeframe.duration_s,
+                # For provenance only (not read back): the values actually
+                # written to config.csv, and where Slope Tolerance came from.
+                "tuning": _tuning_summary(tuning),
             },
             indent=2,
         )
@@ -329,13 +437,27 @@ def build_caflood_job(
             zf.write(job_dir / name, arcname=name)
 
     return BuildResult(
-        work_dir=job_dir, zip_path=zip_path, files=files, warnings=warnings
+        work_dir=job_dir,
+        zip_path=zip_path,
+        files=files,
+        warnings=warnings,
+        tuning=_tuning_summary(tuning),
     )
 
 
 # --------------------------------------------------------------------------
 # Small helpers
 # --------------------------------------------------------------------------
+
+
+def _tuning_summary(tuning: dict[str, Any]) -> dict[str, Any]:
+    """Tuning in tuningConfig's terms, for job.json and the logs."""
+    summary = {src: tuning[dest] for src, dest in _TUNING_CONFIG_KEYS.items()}
+    summary["maxIterations"] = MAX_ITERATIONS
+    summary["slopeToleranceSource"] = tuning["slope_tol_source"]
+    if tuning.get("dem_mean_slope") is not None:
+        summary["demMeanSlopePercent"] = round(tuning["dem_mean_slope"], 3)
+    return summary
 
 
 def _sanitize(text: str) -> str:
@@ -446,6 +568,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for warning in result.warnings:
         log.warning(warning)
+    log.info("Tuning: %s", json.dumps(result.tuning))
     log.info(
         "Built CAFLOOD job for %s: %s (%s, %d files) -> streaming to stdout",
         payload.execution_id,

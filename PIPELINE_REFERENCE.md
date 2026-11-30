@@ -337,19 +337,66 @@ configuration.
 | Selection `location`                      | WGS84 → StudyArea CRS (pyproj). A **Point** becomes a one-cell `Zone`: centre of the DEM cell, width and height = cell size. CAFLOOD resolves a zone to the cell containing its top-left corner plus `ceil(w/cellsize) × ceil(h/cellsize)` cells. A **Polygon** becomes an `Area` (bounding box). A point outside the DEM is an error. A water-level point on a NODATA cell is an error. |
 | `requestedOutputs.rasterSpatialOutputs`   | One raster CSV per variable (`waterDepth` → `WD`, `waterVelocity` → `VEL`), peak + periodic snapshots every `outputRecoringPeriod` s. Without `requestedOutputs`: peak WD + VEL only.                                                                                                                                                                                                    |
 | `requestedOutputs.pointMonitoringOutputs` | Supported but unused so far: one time-plot CSV per variable at the `controlPoints`' (reprojected) locations.                                                                                                                                                                                                                                                                             |
-| `tuningConfig`                            | Optional (`alpha`, `maxDt`, `minDt`, `maxIteration`, `roughnessGlobal`). Missing keys use `DEFAULT_TUNING`, with a warning. `boundaryElevation` is ignored (with a warning): Boundary Ele is always -10000 (open boundary, see `BOUNDARY_ELE`).                                                                                                                                                                                                                                         |
+| `tuningConfig`                            | Optional "advanced settings", see [§3.2](#32-tuning-parameters). Each key is optional too.                                                                                                                                                                                                                                                                                              |
 | `initalWaterDepth`                        | Ignored (CAFLOOD cold start).                                                                                                                                                                                                                                                                                                                                                            |
 
 Fixed settings:
 
 - model `WCA2Dv2`;
 - `Update DT` 60 s (CAFLOOD's maximum);
+- `Max Iterations` 100,000,000: CAFLOOD stops **silently** at this limit and
+  writes its outputs as if the run had finished, so it's kept out of reach
+  (the former 2,000,000 cut long runs halfway). A run that stops short of
+  Time End anyway gets a warning ([§5.2](#52-how-the-state-is-decided-caflood_statuspy));
+- `Boundary Ele` -10000 (open boundary, see `BOUNDARY_ELE`);
 - `Raster VEL Vector, false`: velocity as speed and angle grids instead of a
   CSV point cloud about 6× larger;
 - `Raster Decimal Places, 3`;
 - console, computation-time and volume-check output enabled.
 
-### 3.2 Job folder (actual output for the ServiceExecution in [§2.3](#23-serviceexecution-relative-timeframe-implemented))
+### 3.2 Tuning parameters
+
+CAFLOOD recomputes its time step every `Update DT` (60 s of simulated time):
+the smallest of `Max DT`, a velocity limit (`Alpha × cell size / max
+velocity`) and a slope limit evaluated in every cell whose water-surface
+slope is above `Slope Tolerance`, clamped between `Min DT` and `Max DT`.
+Flat water gives tiny steps, hence slow runs. Defaults follow the advice of
+the CAFLOOD developers (#8431 (CAFlood time-step parameters)):
+
+| `tuningConfig` key | `config.csv` row              | Default                                                                                   | Allowed       |
+| ------------------ | ----------------------------- | ----------------------------------------------------------------------------------------- | ------------- |
+| `slopeTolerance`   | `Slope Tolerance (%)`         | a tenth of the DEM's mean slope (in %), at least 0.1 (CAFLOOD's own default)              | ≥ 0           |
+| `alpha`            | `Alpha (Fraction DT 0.0-1.0)` | 0.1 (benchmark cases of the original paper)                                               | 0.01 to 1     |
+| `minDt`            | `Min DT (seconds)`            | 0.1                                                                                       | > 0, ≤ `maxDt` |
+| `maxDt`            | `Max DT (seconds)`            | 5                                                                                         | ≤ 60          |
+| `roughnessGlobal`  | `Roughness Global`            | 0.03 (Manning's n)                                                                        | > 0           |
+
+- **Slope Tolerance** is the main runtime / accuracy trade-off: higher means
+  larger steps and faster runs, with slightly noisier results. The mean
+  slope is the elevation gradient averaged over the cells whose neighbours
+  aren't NODATA. Examples: the Menton test DEMs (mean slope 41 to 48 %) give
+  4.1 to 4.8 %; `test8DEMFinal.asc` (5.3 %) gives 0.53 %, close to the 0.528 %
+  of CAFLOOD's own benchmark setup for that case.
+- **Alpha** near 0 would pin the step to `Min DT` for the whole run.
+- **Each key is optional,** and so is `tuningConfig`: a missing or `null` key
+  keeps its default. Values are numbers (numeric strings are accepted).
+- **Any value outside its range fails the build** (exit 1) with the list of
+  problems.
+- **`maxIteration` and `boundaryElevation` are ignored** with a warning (both
+  are fixed). Unknown keys are ignored with a warning, so a typo doesn't go
+  unnoticed.
+- The values used go to the build log and to `job.json` (`tuning`).
+
+Payload (any of a plain object, `Property` or `JsonProperty`):
+
+```json
+"tuningConfig": {
+  "type": "JsonProperty",
+  "json": { "slopeTolerance": 0.5, "alpha": null }
+}
+```
+
+### 3.3 Job folder (actual output for the ServiceExecution in [§2.3](#23-serviceexecution-relative-timeframe-implemented))
 
 ```text
 5be89d42-92c2-400b-b788-2fa59396d9bd/        (zipped as 5be89d42-...-2fa59396d9bd.zip)
@@ -411,8 +458,9 @@ Time End (seconds),129600.0
 Max DT (seconds),5.0
 Min DT (seconds),0.1
 Update DT (seconds),60.0
-Alpha (Fraction DT 0.0-1.0),0.7
-Max Iterations,2000000
+Alpha (Fraction DT 0.0-1.0),0.1
+Max Iterations,100000000
+Slope Tolerance (%),4.82
 Roughness Global,0.03
 Boundary Ele (Hi/Closed-Lo/Open),-10000.0
 Elevation ASCII,dem.asc
@@ -429,16 +477,29 @@ Check Volumes,true
 ```
 
 `job.json` isn't read by CAFLOOD. `caflood_publish.py` uses it to
-georeference the outputs:
+georeference the outputs; `tuning` is there for provenance only:
 
 ```json
 {
   "serviceExecutionId": "urn:ngsi-ld:ServiceExecution:5be89d42-92c2-400b-b788-2fa59396d9bd",
   "studyAreaId": "urn:ngsi-ld:StudyArea:468709aa-1c52-4261-8452-4acdbea0eef1",
   "crs": "EPSG:2154",
-  "timeEndS": 129600.0
+  "timeEndS": 129600.0,
+  "tuning": {
+    "alpha": 0.1,
+    "maxDt": 5.0,
+    "minDt": 0.1,
+    "roughnessGlobal": 0.03,
+    "slopeTolerance": 4.82,
+    "maxIterations": 100000000,
+    "slopeToleranceSource": "dem",
+    "demMeanSlopePercent": 48.2
+  }
 }
 ```
+
+`slopeToleranceSource` is `dem` (computed) or `tuningConfig` (given by the
+user, and then without `demMeanSlopePercent`).
 
 ---
 
@@ -618,6 +679,16 @@ NODATA, 4 = reaches the domain edge. It's
 read with a `grep` over the whole log, because post-processing output can
 push it out of the tail.
 
+**Iterations.** Every 300 s of simulated time (CAFLOOD's default console
+`Output Period`) the log has a line
+`Total iterations = N Simulation time (MIN) = X …`. The last one, also
+grepped from the whole log, gives `iterations` and `averageDtS` (X·60 / N)
+in `detail`, while running and at the end: a quick way to compare tuning
+settings. A run that exits 0 gets a warning when it stopped short of
+Time End: its last line is more than 300 s before Time End, or it has
+reached `Max Iterations` before Time End. CAFLOOD doesn't always log its
+very last step, hence the margin.
+
 **Errors** are CAFLOOD's own lines: on failure it prints to stderr (which
 goes to `output.log`) and returns `EXIT_FAILURE`. For example:
 
@@ -674,8 +745,9 @@ cd <runs_dir> && for d in */; do touch "$d/reported"; done
 `python caflood_publish.py <folder>`:
 
 1. **Fetch:** pulls `output_dir/*.asc|*.csv`, without the `*_A_*` angle
-   grids, plus `config.csv`, `job.json` and the `CODE:` line of `output.log`,
-   as one gzipped tar over SSH.
+   grids, plus `config.csv`, `job.json` and, from `output.log`, the `CODE:`
+   line and the last `Total iterations` line (in a small `log_summary`
+   file), as one gzipped tar over SSH.
 2. **Convert** every raster to a **Cloud-Optimised GeoTIFF**, with the CRS
    from `job.json`:
 
@@ -753,8 +825,9 @@ Output on success (abridged; URLs are illustrative):
 - `timeSeries` is present only if point outputs were requested.
 - `qualityCode` is CAFLOOD's `CODE:`. When it's 1, 2 or 4, a readable warning
   explains it.
-- Other warnings: no `CODE:` found, or output files that weren't recognised
-  and weren't published.
+- Other warnings: no `CODE:` found, the run stopped before Time End
+  (results after that time are missing, see [§5.2](#52-how-the-state-is-decided-caflood_statuspy)),
+  or output files that weren't recognised and weren't published.
 
 Objects are named with random UUIDs, so **the manifest is the only index**
 of a run's results.
@@ -893,7 +966,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 
-117 offline tests, a few seconds. No network, VM or example files: the
+138 offline tests, a few seconds. No network, VM or example files: the
 fixtures (`tests/conftest.py`) generate a 20 × 10-cell Lambert-93 DEM near
 Menton, a CAFLOOD log in the real format, and run folders and output
 rasters. Stellio and S3 are replaced by fakes. They cover:
@@ -901,7 +974,10 @@ rasters. Stellio and S3 are replaced by fakes. They cover:
 - both payload shapes, input resolution, ISO durations, timeframes;
 - point → one-cell zone, polygon → area, water depth + ground elevation;
 - the whole job folder and `config.csv`;
+- tuning: DEM mean slope and Slope Tolerance default, overrides key by key,
+  null / ignored / unknown keys, every invalid value;
 - every status scenario and the progress values;
+- iterations and average time step, runs stopped before Time End;
 - poll actions and broker update bodies (no nulls);
 - scan and marking, including unsafe folder names;
 - orphaned runs: 404 → stopped and marked, unknown answers change nothing,
@@ -924,8 +1000,10 @@ They don't cover the real SSH, Stellio and S3 calls. For those, use the
 - **Dev platform:** entities, the wrapper's NiFi and file storage all use
   the dev platform (one set of `STELLIO_*` credentials). Production will move to
   the target platform: broker, tenant, `FILE_STORAGE_URL` and its realm.
-- **No `tuningConfig` in current payloads:** every run uses `DEFAULT_TUNING`
-  (roughness 0.03). Boundary Ele is always -10000 (open boundary).
+- **No `tuningConfig` in current payloads yet:** runs use the defaults of
+  [§3.2](#32-tuning-parameters) until the frontend sends advanced settings.
+  The Alpha default (0.1) is still to be compared with the former 0.7 on a
+  real run. Boundary Ele is always -10000 (open boundary).
 - **Final PATCH retries have no cap:** if a `finalize` can never be PATCHed
   (e.g. the ServiceExecution was deleted), it's re-sent at every poll.
 - **Number of snapshots** = `Time End / outputRecoringPeriod` per variable

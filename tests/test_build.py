@@ -6,13 +6,15 @@ from __future__ import annotations
 
 import csv
 import json
+import math
+import re
 import zipfile
 
 import pytest
 
-from caflood_build import build_caflood_job, main
+from caflood_build import CAFLOOD_DEFAULT_SLOPE_TOL, build_caflood_job, default_slope_tolerance, main
 from caflood_common import InputResolutionError
-from caflood_inputs import parse_payload
+from caflood_inputs import DemGrid, parse_payload
 from conftest import (
     DEM_CELL,
     EXECUTION_ID,
@@ -26,6 +28,7 @@ from conftest import (
     relationship,
     relative_execution,
     study_area,
+    write_asc,
 )
 
 SHORT_NAME = EXECUTION_ID.rsplit(":", 1)[-1]
@@ -75,8 +78,83 @@ def test_config_csv(tmp_path, dem_path, execution):
     assert config["Raster Grid CSV"] == ["raster_WD.csv", "raster_VEL.csv"]
     assert config["Raster VEL Vector"] == ["false"]
     assert config["Raster Decimal Places"] == ["3"]
-    assert config["Roughness Global"] == ["0.03"]  # DEFAULT_TUNING without tuningConfig
-    assert any("tuningConfig" in w for w in result.warnings)
+    # Defaults without tuningConfig - and no warning about it any more.
+    assert config["Alpha (Fraction DT 0.0-1.0)"] == ["0.1"]
+    assert config["Max DT (seconds)"] == ["5.0"]
+    assert config["Min DT (seconds)"] == ["0.1"]
+    assert config["Roughness Global"] == ["0.03"]
+    assert config["Max Iterations"] == ["100000000"]
+    assert config["Slope Tolerance (%)"] == [str(SLOPE_TOL)]
+    assert not any("tuningConfig" in w for w in result.warnings)
+
+
+# Test DEM: elevation = row * 100 + col on 5 m cells -> gradient (0.2, 20),
+# mean slope hypot(0.2, 20) = 2000.1 %, default Slope Tolerance a tenth of it.
+MEAN_SLOPE = math.hypot(0.2, 20) * 100
+SLOPE_TOL = round(MEAN_SLOPE / 10, 3)
+
+
+def tuning_of(tmp_path, execution, tuning_config):
+    execution["input"]["tuningConfig"] = tuning_config
+    result = build(tmp_path, execution, dem_source="dem.asc")
+    return read_rows(result.work_dir / "config.csv"), result
+
+
+def test_mean_slope_of_the_dem(dem_path):
+    assert DemGrid.from_asc(dem_path).mean_slope_percent() == pytest.approx(MEAN_SLOPE)
+
+
+def test_slope_tolerance_floor_and_undefined_slope(tmp_path):
+    flat = write_asc(tmp_path / "flat.asc", [[5.0] * 4] * 3, xll=0, yll=0, cellsize=5, nodata=-9999)
+    assert default_slope_tolerance(DemGrid.from_asc(flat)) == (CAFLOOD_DEFAULT_SLOPE_TOL, 0.0)
+    one_row = write_asc(tmp_path / "row.asc", [[1.0, 2.0, 3.0]], xll=0, yll=0, cellsize=5, nodata=-9999)
+    assert default_slope_tolerance(DemGrid.from_asc(one_row)) == (CAFLOOD_DEFAULT_SLOPE_TOL, None)
+
+
+def test_tuning_config_overrides_key_by_key(tmp_path, dem_path, execution):
+    config, result = tuning_of(tmp_path, execution, {
+        "type": "JsonProperty",
+        "json": {"alpha": 0.7, "minDt": None, "slopeTolerance": "0.5"},  # null = default, numeric string ok
+    })
+    assert config["Alpha (Fraction DT 0.0-1.0)"] == ["0.7"]
+    assert config["Min DT (seconds)"] == ["0.1"]
+    assert config["Max DT (seconds)"] == ["5.0"]
+    assert config["Slope Tolerance (%)"] == ["0.5"]
+    assert result.warnings == []
+    job = json.loads((result.work_dir / "job.json").read_text())
+    assert job["tuning"]["slopeToleranceSource"] == "tuningConfig"
+    assert "demMeanSlopePercent" not in job["tuning"]
+
+
+def test_tuning_config_ignored_and_unknown_keys_warn(tmp_path, dem_path, execution):
+    config, result = tuning_of(tmp_path, execution, {
+        "type": "Property",
+        "value": {"maxIteration": 2000, "boundaryElevation": 0, "slopeTolerence": 1},
+    })
+    assert config["Max Iterations"] == ["100000000"]
+    assert config["Boundary Ele (Hi/Closed-Lo/Open)"] == ["-10000.0"]
+    assert config["Slope Tolerance (%)"] == [str(SLOPE_TOL)]  # the typo didn't override it
+    assert any("maxIteration ignored" in w for w in result.warnings)
+    assert any("boundaryElevation ignored" in w for w in result.warnings)
+    assert any("slopeTolerence" in w and "not recognised" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize("tuning_config, message", [
+    ({"alpha": 0}, "alpha = 0.0 is outside"),
+    ({"alpha": 1.5}, "alpha = 1.5 is outside"),
+    ({"minDt": 0}, "minDt = 0.0 must be > 0"),
+    ({"maxDt": 120}, "maxDt = 120.0 must be <= 60"),
+    ({"minDt": 10}, "minDt = 10.0 must be <= maxDt = 5.0"),
+    ({"roughnessGlobal": -0.1}, "roughnessGlobal = -0.1 must be > 0"),
+    ({"slopeTolerance": -1}, "slopeTolerance = -1.0 must be >= 0"),
+    ({"alpha": "fast"}, "tuningConfig.alpha must be a number"),
+    ({"alpha": True}, "tuningConfig.alpha must be a number"),
+    ({"alpha": "nan"}, "must be a finite number"),
+    ([0.1], "tuningConfig must be an object"),
+])
+def test_invalid_tuning_config_fails_the_build(tmp_path, dem_path, execution, tuning_config, message):
+    with pytest.raises(InputResolutionError, match=re.escape(message)):
+        tuning_of(tmp_path, execution, tuning_config)
 
 
 def test_event_and_output_csvs(tmp_path, dem_path, execution):
@@ -104,6 +182,9 @@ def test_job_json(tmp_path, dem_path, execution):
     assert json.loads((work / "job.json").read_text()) == {
         "serviceExecutionId": EXECUTION_ID, "studyAreaId": STUDY_AREA_ID,
         "crs": "EPSG:2154", "timeEndS": 129600.0,
+        "tuning": {"alpha": 0.1, "maxDt": 5.0, "minDt": 0.1, "roughnessGlobal": 0.03,
+                   "slopeTolerance": SLOPE_TOL, "maxIterations": 100_000_000,
+                   "slopeToleranceSource": "dem", "demMeanSlopePercent": round(MEAN_SLOPE, 3)},
     }
 
 
